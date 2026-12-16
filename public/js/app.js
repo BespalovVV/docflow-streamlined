@@ -30,12 +30,16 @@
     };
   }
 
+  let pendingPasswordResetToken = null;
+
   function setAuthStep(step) {
     const steps = {
       login: document.getElementById('auth-step-login'),
       setup: document.getElementById('auth-step-2fa-setup'),
       backup: document.getElementById('auth-step-2fa-backup'),
-      verify: document.getElementById('auth-step-2fa-verify')
+      verify: document.getElementById('auth-step-2fa-verify'),
+      forgot: document.getElementById('auth-step-forgot'),
+      reset: document.getElementById('auth-step-reset')
     };
     Object.entries(steps).forEach(([key, el]) => {
       if (!el) return;
@@ -45,6 +49,7 @@
 
     if (step === 'login') {
       resetPending2FA();
+      pendingPasswordResetToken = null;
       loginError?.classList.add('hidden');
       document.getElementById('twofa-setup-error')?.classList.add('hidden');
       document.getElementById('twofa-verify-error')?.classList.add('hidden');
@@ -56,6 +61,22 @@
       document.getElementById('twofa-verify-error')?.classList.add('hidden');
       const inp = document.getElementById('twofa-verify-code');
       if (inp) { inp.value = ''; setTimeout(() => inp.focus(), 40); }
+    } else if (step === 'forgot') {
+      document.getElementById('forgot-error')?.classList.add('hidden');
+      document.getElementById('forgot-success')?.classList.add('hidden');
+      const inp = document.getElementById('forgot-email');
+      const loginEmail = document.getElementById('login-email')?.value?.trim();
+      if (inp) {
+        if (!inp.value && loginEmail) inp.value = loginEmail;
+        setTimeout(() => inp.focus(), 40);
+      }
+    } else if (step === 'reset') {
+      document.getElementById('reset-error')?.classList.add('hidden');
+      document.getElementById('reset-success')?.classList.add('hidden');
+      const passInp = document.getElementById('reset-new-password');
+      const confirmInp = document.getElementById('reset-confirm-password');
+      if (passInp) passInp.value = '';
+      if (confirmInp) confirmInp.value = '';
     }
   }
 
@@ -596,6 +617,12 @@
     twoFaVerifyForm?.addEventListener('submit', handle2FAVerify);
     document.getElementById('btn-2fa-setup-back')?.addEventListener('click', () => setAuthStep('login'));
     document.getElementById('btn-2fa-verify-back')?.addEventListener('click', () => setAuthStep('login'));
+    document.getElementById('btn-forgot-password')?.addEventListener('click', openForgotPasswordStep);
+    document.getElementById('btn-forgot-back')?.addEventListener('click', () => setAuthStep('login'));
+    document.getElementById('forgot-password-form')?.addEventListener('submit', handleForgotPasswordSubmit);
+    document.getElementById('btn-reset-back')?.addEventListener('click', () => setAuthStep('login'));
+    document.getElementById('btn-reset-request-new')?.addEventListener('click', openForgotPasswordStep);
+    document.getElementById('reset-password-form')?.addEventListener('submit', handleResetPasswordSubmit);
 
     document.getElementById('btn-copy-2fa-secret')?.addEventListener('click', async () => {
       if (!pending2FA.manualSecret) return;
@@ -1306,16 +1333,175 @@
     }
   }
 
+  async function openForgotPasswordStep() {
+    setAuthStep('forgot');
+    const disabledNote = document.getElementById('forgot-disabled-note');
+    const submitBtn = document.getElementById('btn-forgot-submit');
+    if (disabledNote) disabledNote.classList.add('hidden');
+    if (submitBtn) submitBtn.disabled = false;
+
+    try {
+      const status = await API.getPasswordResetStatus();
+      if (!status || !status.enabled) {
+        if (disabledNote) disabledNote.classList.remove('hidden');
+        if (submitBtn) submitBtn.disabled = true;
+      }
+    } catch (e) {}
+  }
+
+  async function handleForgotPasswordSubmit(e) {
+    e.preventDefault();
+    const emailInput = document.getElementById('forgot-email');
+    const errEl = document.getElementById('forgot-error');
+    const okEl = document.getElementById('forgot-success');
+    const submitBtn = document.getElementById('btn-forgot-submit');
+
+    errEl?.classList.add('hidden');
+    okEl?.classList.add('hidden');
+
+    const email = emailInput?.value?.trim() || '';
+    if (!email) return;
+
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const data = await API.requestPasswordReset(email);
+      if (okEl) {
+        okEl.textContent = data.message || 'Если учётная запись с таким email существует, письмо отправлено.';
+        okEl.classList.remove('hidden');
+      }
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message || 'Не удалось отправить запрос на восстановление пароля';
+        errEl.classList.remove('hidden');
+      }
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  }
+
+  async function startPasswordResetFlow(rawToken) {
+    showAuthScreen();
+    pendingPasswordResetToken = rawToken;
+    setAuthStep('reset');
+
+    const hintEl = document.getElementById('reset-email-hint');
+    const errEl = document.getElementById('reset-error');
+    const submitBtn = document.getElementById('btn-reset-submit');
+    const newReqBtn = document.getElementById('btn-reset-request-new');
+    const newPassInp = document.getElementById('reset-new-password');
+    const confirmInp = document.getElementById('reset-confirm-password');
+
+    if (hintEl) hintEl.textContent = 'Проверяем ссылку восстановления...';
+    if (newReqBtn) newReqBtn.classList.add('hidden');
+    if (submitBtn) submitBtn.disabled = true;
+    if (newPassInp) newPassInp.disabled = false;
+    if (confirmInp) confirmInp.disabled = false;
+
+    try {
+      const info = await API.validatePasswordResetToken(rawToken);
+      if (hintEl) {
+        hintEl.textContent = `Аккаунт: ${info.emailMasked || 'ваш профиль'}. После смены пароля потребуется вход с кодом 2FA.`;
+      }
+      if (submitBtn) submitBtn.disabled = false;
+      setTimeout(() => newPassInp?.focus(), 40);
+    } catch (err) {
+      pendingPasswordResetToken = null;
+      if (hintEl) hintEl.textContent = 'Не удалось подтвердить ссылку сброса пароля.';
+      if (errEl) {
+        errEl.textContent = err.message || 'Ссылка для сброса пароля недействительна или истекла';
+        errEl.classList.remove('hidden');
+      }
+      if (newPassInp) newPassInp.disabled = true;
+      if (confirmInp) confirmInp.disabled = true;
+      if (newReqBtn) newReqBtn.classList.remove('hidden');
+    }
+  }
+
+  async function handleResetPasswordSubmit(e) {
+    e.preventDefault();
+    const errEl = document.getElementById('reset-error');
+    const okEl = document.getElementById('reset-success');
+    const submitBtn = document.getElementById('btn-reset-submit');
+    const newPass = document.getElementById('reset-new-password')?.value || '';
+    const confirmPass = document.getElementById('reset-confirm-password')?.value || '';
+
+    errEl?.classList.add('hidden');
+    okEl?.classList.add('hidden');
+
+    if (!pendingPasswordResetToken) {
+      if (errEl) {
+        errEl.textContent = 'Ссылка для сброса пароля недействительна. Запросите новую.';
+        errEl.classList.remove('hidden');
+      }
+      return;
+    }
+    if (newPass.length < 8) {
+      if (errEl) {
+        errEl.textContent = 'Пароль должен содержать не менее 8 символов.';
+        errEl.classList.remove('hidden');
+      }
+      return;
+    }
+    if (newPass !== confirmPass) {
+      if (errEl) {
+        errEl.textContent = 'Введённые пароли не совпадают.';
+        errEl.classList.remove('hidden');
+      }
+      return;
+    }
+
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const data = await API.confirmPasswordReset(pendingPasswordResetToken, newPass);
+      pendingPasswordResetToken = null;
+      if (okEl) {
+        okEl.textContent = data.message || 'Пароль успешно изменён. Теперь войдите с новым паролем.';
+        okEl.classList.remove('hidden');
+      }
+      setTimeout(() => {
+        setAuthStep('login');
+      }, 1800);
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message || 'Не удалось обновить пароль';
+        errEl.classList.remove('hidden');
+      }
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  }
+
   async function checkAuth() {
     const params = new URLSearchParams(window.location.search);
     const ssoCode = params.get('sso_code');
     const ssoLink = params.get('sso_link');
     const ssoError = params.get('sso_error');
     const ssoAuthorize = params.get('sso_authorize');
+    const resetToken = params.get('reset_token');
+    const mailOAuth = params.get('mail_oauth');
+    const mailOAuthError = params.get('mail_oauth_error');
 
-    if (ssoCode || ssoLink || ssoError || ssoAuthorize) {
+    if (ssoCode || ssoLink || ssoError || ssoAuthorize || resetToken || mailOAuth || mailOAuthError) {
       const cleanUrl = window.location.pathname + (window.location.hash || '');
       window.history.replaceState({}, document.title, cleanUrl);
+    }
+
+    if (mailOAuth === 'success') {
+      sessionStorage.setItem('docflow_mail_oauth_flash', JSON.stringify({
+        type: 'success',
+        message: 'Системная почта OAuth2 успешно подключена. Теперь можно отправить тестовое письмо.'
+      }));
+      sessionStorage.setItem('docflow_users_tab', 'mail_oauth');
+    } else if (mailOAuthError) {
+      sessionStorage.setItem('docflow_mail_oauth_flash', JSON.stringify({
+        type: 'error',
+        message: mailOAuthError
+      }));
+      sessionStorage.setItem('docflow_users_tab', 'mail_oauth');
+    }
+
+    if (resetToken) {
+      await startPasswordResetFlow(resetToken);
+      return;
     }
 
     if (ssoAuthorize === '1') {
@@ -1369,6 +1555,16 @@
         sessionStorage.removeItem('docflow_sso_authorize');
         window.location.href = '/api/sso/labspace?resume=1';
         return;
+      }
+      const mailOAuthFlashRaw = sessionStorage.getItem('docflow_mail_oauth_flash');
+      if (mailOAuthFlashRaw) {
+        sessionStorage.removeItem('docflow_mail_oauth_flash');
+        try {
+          const flash = JSON.parse(mailOAuthFlashRaw);
+          if (flash?.message) {
+            setTimeout(() => AppState.showAlert(flash.message, flash.type || 'info'), 200);
+          }
+        } catch (e) {}
       }
       switchView(getInitialView());
     } catch (err) {

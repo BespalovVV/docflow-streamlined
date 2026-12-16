@@ -42,7 +42,14 @@ window.UsersModule = (function() {
     updateHeaderAndActions(containerEl);
     const currentUser = AppState.getCurrentUser();
     const isAdmin = currentUser?.role === 'ADMIN' || currentUser?.role_code === 'admin';
-    if (!isAdmin && activeTab === 'stats') {
+    const requestedTab = sessionStorage.getItem('docflow_users_tab');
+    if (requestedTab) {
+      sessionStorage.removeItem('docflow_users_tab');
+      if (isAdmin && (requestedTab === 'mail_oauth' || requestedTab === 'stats')) {
+        activeTab = requestedTab;
+      }
+    }
+    if (!isAdmin && (activeTab === 'stats' || activeTab === 'mail_oauth')) {
       activeTab = 'list';
     }
 
@@ -61,6 +68,9 @@ window.UsersModule = (function() {
           ${isAdmin ? `
             <button class="btn btn-sm ${activeTab === 'stats' ? 'btn-primary' : 'btn-secondary'}" id="tab-users-stats">
               <svg class="df-ico" width="15" height="15" aria-hidden="true"><use href="#df-ico-bar-chart"/></svg> Статистика и загрузка
+            </button>
+            <button class="btn btn-sm ${activeTab === 'mail_oauth' ? 'btn-primary' : 'btn-secondary'}" id="tab-users-mail-oauth">
+              <svg class="df-ico" width="15" height="15" aria-hidden="true"><use href="#df-ico-mail"/></svg> Почта OAuth2
             </button>
           ` : ''}
         </div>
@@ -90,10 +100,19 @@ window.UsersModule = (function() {
       activeTab = 'stats';
       render(containerEl);
     });
+    document.getElementById('tab-users-mail-oauth')?.addEventListener('click', () => {
+      activeTab = 'mail_oauth';
+      render(containerEl);
+    });
 
     const contentArea = document.getElementById('users-content-area');
 
     try {
+      if (activeTab === 'mail_oauth' && isAdmin) {
+        await renderSystemMailOAuthView(contentArea, currentUser, containerEl);
+        return;
+      }
+
       if (activeTab === 'stats') {
         await renderStatsView(contentArea, containerEl);
         return;
@@ -240,6 +259,13 @@ window.UsersModule = (function() {
                       : 'background: rgba(245, 158, 11, 0.14); color: #f59e0b; border: 1px solid rgba(245, 158, 11, 0.3);'}">
                       ${u.totp_enabled ? '<svg class="df-ico" width="15" height="15" aria-hidden="true"><use href="#df-ico-lock"/></svg> 2FA активна' : '<svg class="df-ico" width="15" height="15" aria-hidden="true"><use href="#df-ico-clock"/></svg> 2FA не настроена'}
                     </span>
+                    ${isAdmin ? `
+                      <span class="badge" style="${u.sso_linked
+                        ? 'background: rgba(59, 130, 246, 0.14); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.3);'
+                        : 'background: rgba(148, 163, 184, 0.12); color: var(--text-muted); border: 1px solid var(--border-color);'}">
+                        <svg class="df-ico" width="14" height="14" aria-hidden="true"><use href="#df-ico-link"/></svg> ${u.sso_linked ? 'SSO связан' : 'SSO не связан'}
+                      </span>
+                    ` : ''}
                   </div>
                 </div>
 
@@ -247,6 +273,7 @@ window.UsersModule = (function() {
                   <div style="display: flex; gap: 6px; border-top: 1px solid var(--border-color); padding-top: 12px; margin-top: 14px; flex-wrap: wrap;">
                     <button class="btn btn-secondary btn-sm edit-user-btn" data-id="${u.id}" style="flex: 1;"><svg class='df-ico' width='15' height='15' aria-hidden='true'><use href='#df-ico-pencil'/></svg> Редактировать</button>
                     <button class="btn btn-secondary btn-sm assign-dept-btn" data-id="${u.id}" title="Назначить или сменить отдел"><svg class='df-ico' width='15' height='15' aria-hidden='true'><use href='#df-ico-building'/></svg> Отдел</button>
+                    <button class="btn btn-secondary btn-sm sync-sso-btn" data-id="${u.id}" title="Синхронизировать привязку SSO с LabSpace по email"><svg class='df-ico' width='15' height='15' aria-hidden='true'><use href='#df-ico-link'/></svg> SSO</button>
                     ${u.totp_enabled && !isUserAdmin ? `
                       <button class="btn btn-secondary btn-sm reset-2fa-btn" data-id="${u.id}" title="Аварийный сброс 2FA пользователя" style="color: #f59e0b;"><svg class='df-ico' width='15' height='15' aria-hidden='true'><use href='#df-ico-refresh'/></svg> 2FA</button>
                     ` : ''}
@@ -552,6 +579,36 @@ window.UsersModule = (function() {
         if (user) {
           const depts = cachedDepartments.length > 0 ? cachedDepartments : await API.getDepartments().catch(() => []);
           openAssignDepartmentModal(user, depts, containerEl);
+        }
+      });
+    });
+
+    contentArea.querySelectorAll('.sync-sso-btn').forEach(btn => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const id = parseInt(btn.getAttribute('data-id'), 10);
+        const origHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.textContent = '...';
+        try {
+          const res = await API.syncUserSso(id);
+          const st = res?.sso_sync?.status;
+          if (st === 'linked' || st === 'already_linked') {
+            AppState.showAlert('SSO привязка с LabSpace успешно подтверждена (вход заработает после настройки 2FA в обоих сервисах)', 'success');
+          } else if (st === 'not_found') {
+            AppState.showAlert('Пользователь с таким email пока не найден в LabSpace — связка произойдёт автоматически при создании его там', 'warning');
+          } else if (st === 'conflict') {
+            AppState.showAlert('Обнаружен конфликт привязки SSO: этот email или пользователь уже привязан к другому ID', 'danger');
+          } else if (st === 'disabled') {
+            AppState.showAlert('Интеграция SSO с LabSpace не настроена в переменных окружения', 'warning');
+          } else {
+            AppState.showAlert('Сервис LabSpace сейчас недоступен для синхронизации SSO', 'warning');
+          }
+          render(containerEl);
+        } catch (err) {
+          AppState.showAlert('Ошибка синхронизации SSO: ' + err.message, 'danger');
+          btn.disabled = false;
+          btn.innerHTML = origHtml;
         }
       });
     });
@@ -1221,15 +1278,213 @@ window.UsersModule = (function() {
               }
             } catch (e) {}
           }
-          AppState.showAlert('Данные участника обновлены', 'success');
+          const ssoSt = updated?.sso_sync?.status;
+          let msg = 'Данные участника обновлены';
+          let level = 'success';
+          if (ssoSt === 'linked') {
+            msg += '. Аккаунт автоматически связан с LabSpace по email (SSO заработает после настройки 2FA).';
+          } else if (ssoSt === 'conflict') {
+            msg += ', но при автосвязке SSO обнаружен конфликт существующих ID.';
+            level = 'warning';
+          }
+          AppState.showAlert(msg, level);
         } else {
-          await API.createUser(payload);
-          AppState.showAlert('Новый участник добавлен в систему', 'success');
+          const created = await API.createUser(payload);
+          const ssoSt = created?.sso_sync?.status;
+          let msg = 'Новый участник добавлен в систему';
+          let level = 'success';
+          if (ssoSt === 'linked') {
+            msg += '. Аккаунт связан с LabSpace по email (вход по SSO станет доступен после настройки 2FA в обоих сервисах).';
+          } else if (ssoSt === 'not_found') {
+            msg += '. В LabSpace этот email пока не найден — связка произойдёт автоматически при создании пользователя там.';
+          } else if (ssoSt === 'conflict') {
+            msg += ', но при автосвязке SSO обнаружен конфликт привязок.';
+            level = 'warning';
+          } else if (ssoSt === 'unavailable') {
+            msg += '. LabSpace не ответил на автосинхронизацию SSO — можно повторить кнопкой «SSO» позже.';
+            level = 'warning';
+          }
+          AppState.showAlert(msg, level);
         }
         AppState.closeModal();
         render(containerEl);
       } catch (err) {
         AppState.showAlert('Ошибка при сохранении участника: ' + err.message, 'danger');
+      }
+    });
+  }
+
+  async function renderSystemMailOAuthView(contentArea, currentUser, containerEl) {
+    const status = await API.getSystemMailStatus();
+    const providerLabels = {
+      yandex: 'Яндекс 360 / Яндекс Почта',
+      google: 'Google Workspace / Gmail',
+      microsoft: 'Microsoft 365 / Exchange Online',
+      custom: 'Пользовательский SMTP XOAUTH2'
+    };
+    const tokenSourceLabels = {
+      database: 'Сохранён в БД (зашифрован AES-256-GCM)',
+      env: 'Задан в переменной .env (SYSTEM_MAIL_OAUTH_REFRESH_TOKEN)',
+      none: 'Отсутствует'
+    };
+
+    const statusBadge = status.configured
+      ? '<span class="badge" style="background: rgba(16,185,129,0.16); color: #10b981; border: 1px solid rgba(16,185,129,0.35);">Готово к отправке</span>'
+      : '<span class="badge" style="background: rgba(245,158,11,0.16); color: #d97706; border: 1px solid rgba(245,158,11,0.35);">Требуется настройка</span>';
+
+    const missingHtml = Array.isArray(status.missingFields) && status.missingFields.length > 0
+      ? `<div style="margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: rgba(245,158,11,0.12); font-size: 12.5px; line-height: 1.5;">
+           <strong>Не заполнены параметры:</strong> ${status.missingFields.map(f => `<code>${AppState.escapeHtml(f)}</code>`).join(', ')}
+         </div>`
+      : '';
+
+    contentArea.innerHTML = `
+      <div class="grid-2" style="gap: 18px; align-items: start;">
+        <div class="card" style="padding: 20px;">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap;">
+            <div>
+              <h3 style="margin: 0 0 4px; font-size: 17px;">Системная почта для сброса пароля (OAuth2)</h3>
+              <p style="margin: 0; color: var(--text-muted); font-size: 12.5px;">Отправка писем по SMTP XOAUTH2 без пароля приложения</p>
+            </div>
+            ${statusBadge}
+          </div>
+
+          <div style="display: grid; gap: 8px; font-size: 13px; border-top: 1px solid var(--border-color); padding-top: 14px;">
+            <div><strong>Провайдер:</strong> ${AppState.escapeHtml(providerLabels[status.provider] || status.provider)}</div>
+            <div><strong>Системный ящик:</strong> <code>${AppState.escapeHtml(status.user || 'не задан')}</code></div>
+            <div><strong>Заголовок From:</strong> <code>${AppState.escapeHtml(status.from || 'не задан')}</code></div>
+            <div><strong>SMTP-сервер:</strong> <code>${AppState.escapeHtml(status.smtpHost || 'не задан')}:${status.smtpPort || ''}</code> (${status.smtpSecure ? 'SSL/TLS' : 'STARTTLS'})</div>
+            <div><strong>Client ID / Secret:</strong> ${status.hasClientId ? 'Client ID задан' : 'Client ID нет'} &bull; ${status.hasClientSecret ? 'Client Secret задан' : 'Client Secret нет'}</div>
+            <div><strong>Refresh Token:</strong> ${AppState.escapeHtml(tokenSourceLabels[status.refreshTokenSource] || status.refreshTokenSource)}</div>
+            ${status.oauthUpdatedAt ? `<div><strong>Обновлён:</strong> ${new Date(status.oauthUpdatedAt).toLocaleString('ru-RU')}</div>` : ''}
+          </div>
+
+          ${missingHtml}
+
+          <div style="margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border-color);">
+            <label style="display: block; font-size: 12px; color: var(--text-muted); margin-bottom: 6px;">Redirect URI для настроек OAuth-приложения у провайдера</label>
+            <div style="display: flex; gap: 8px;">
+              <input type="text" id="sysmail-redirect-uri" readonly value="${AppState.escapeHtml(status.redirectUri || '')}" style="flex: 1; font-family: monospace; font-size: 12px;">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-sysmail-redirect">Скопировать</button>
+            </div>
+          </div>
+
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px;">
+            <button type="button" class="btn btn-primary" id="btn-start-sysmail-oauth" ${status.canStartOAuth ? '' : 'disabled'}>
+              Подключить / обновить через OAuth2
+            </button>
+            ${status.refreshTokenSource === 'database' ? `
+              <button type="button" class="btn btn-secondary" id="btn-disconnect-sysmail-oauth">
+                Сбросить токен в БД
+              </button>
+            ` : ''}
+            <button type="button" class="btn btn-secondary" id="btn-refresh-sysmail-status">Обновить статус</button>
+          </div>
+        </div>
+
+        <div class="card" style="padding: 20px;">
+          <h3 style="margin: 0 0 6px; font-size: 17px;">Тестовая отправка</h3>
+          <p style="margin: 0 0 14px; color: var(--text-muted); font-size: 12.5px;">
+            Проверьте получение OAuth2 access_token и доставку письма по SMTP XOAUTH2 перед включением для сотрудников.
+          </p>
+
+          <form id="sysmail-test-form">
+            <div class="form-group">
+              <label>Email получателя тестового письма</label>
+              <input type="email" id="sysmail-test-to" required value="${AppState.escapeHtml(currentUser?.email || '')}" placeholder="admin@company.ru">
+            </div>
+            <button type="submit" class="btn btn-primary" id="btn-send-sysmail-test" ${status.configured ? '' : 'disabled'}>
+              Отправить тестовое письмо
+            </button>
+          </form>
+
+          <div id="sysmail-test-result" class="hidden" style="margin-top: 12px; padding: 10px 12px; border-radius: 8px; font-size: 12.5px; line-height: 1.45;"></div>
+
+          <details style="margin-top: 18px; border-top: 1px solid var(--border-color); padding-top: 12px;">
+            <summary style="cursor: pointer; font-weight: 600; font-size: 13px;">Памятка по провайдерам (.env)</summary>
+            <div style="margin-top: 10px; font-size: 12.5px; color: var(--text-muted); line-height: 1.6;">
+              <p style="margin: 0 0 8px;"><strong>Яндекс 360 / Почта:</strong> <code>SYSTEM_MAIL_PROVIDER=yandex</code>, право в OAuth-приложении: <code>mail:smtp</code>, в настройках ящика включите доступ по OAuth к <code>smtp.yandex.ru</code>.</p>
+              <p style="margin: 0 0 8px;"><strong>Google Workspace / Gmail:</strong> <code>SYSTEM_MAIL_PROVIDER=google</code>, scope <code>https://mail.google.com/</code>, переведите OAuth Consent Screen в статус <em>Production</em> или <em>Internal</em>.</p>
+              <p style="margin: 0;"><strong>Microsoft 365:</strong> <code>SYSTEM_MAIL_PROVIDER=microsoft</code>, укажите <code>SYSTEM_MAIL_OAUTH_TENANT_ID</code>, право <code>SMTP.Send</code> (delegated), включите Authenticated SMTP для ящика.</p>
+            </div>
+          </details>
+        </div>
+      </div>
+    `;
+
+    document.getElementById('btn-copy-sysmail-redirect')?.addEventListener('click', async () => {
+      const val = document.getElementById('sysmail-redirect-uri')?.value || '';
+      if (!val) return;
+      try {
+        await navigator.clipboard.writeText(val);
+        AppState.showAlert('Redirect URI скопирован в буфер обмена', 'success');
+      } catch (e) {}
+    });
+
+    document.getElementById('btn-refresh-sysmail-status')?.addEventListener('click', () => {
+      render(containerEl);
+    });
+
+    document.getElementById('btn-start-sysmail-oauth')?.addEventListener('click', async () => {
+      const btn = document.getElementById('btn-start-sysmail-oauth');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await API.startSystemMailOAuth();
+        if (res?.authorizeUrl) {
+          window.location.href = res.authorizeUrl;
+        } else {
+          AppState.showAlert('Не удалось получить ссылку авторизации OAuth2', 'danger');
+          if (btn) btn.disabled = false;
+        }
+      } catch (err) {
+        AppState.showAlert(err.message || 'Ошибка запуска OAuth2', 'danger');
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    document.getElementById('btn-disconnect-sysmail-oauth')?.addEventListener('click', async () => {
+      if (!confirm('Удалить сохранённый OAuth2 refresh_token из базы данных?')) return;
+      try {
+        const res = await API.disconnectSystemMailOAuth();
+        AppState.showAlert(res?.message || 'Токен удалён', 'success');
+        render(containerEl);
+      } catch (err) {
+        AppState.showAlert(err.message || 'Не удалось удалить токен', 'danger');
+      }
+    });
+
+    document.getElementById('sysmail-test-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById('btn-send-sysmail-test');
+      const resultEl = document.getElementById('sysmail-test-result');
+      const to = document.getElementById('sysmail-test-to')?.value?.trim() || '';
+      if (!to) return;
+
+      if (btn) btn.disabled = true;
+      if (resultEl) {
+        resultEl.classList.add('hidden');
+        resultEl.textContent = '';
+      }
+
+      try {
+        const res = await API.sendSystemMailTest(to);
+        if (resultEl) {
+          resultEl.style.background = 'rgba(16,185,129,0.14)';
+          resultEl.style.color = '#10b981';
+          resultEl.textContent = `Письмо успешно отправлено на ${res.to} через ${res.smtpHost} (Message-ID: ${res.messageId || 'ok'}).`;
+          resultEl.classList.remove('hidden');
+        }
+        AppState.showAlert('Тестовое письмо отправлено', 'success');
+      } catch (err) {
+        if (resultEl) {
+          resultEl.style.background = 'rgba(239,68,68,0.14)';
+          resultEl.style.color = '#ef4444';
+          resultEl.textContent = err.message || 'Ошибка отправки тестового письма';
+          resultEl.classList.remove('hidden');
+        }
+        AppState.showAlert(err.message || 'Ошибка тестовой отправки', 'danger');
+      } finally {
+        if (btn) btn.disabled = false;
       }
     });
   }

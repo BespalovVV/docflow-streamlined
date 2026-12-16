@@ -66,6 +66,176 @@ function constantTimeEqual(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+function isValidExternalId(val) {
+  if (typeof val !== 'string' && typeof val !== 'number') return false;
+  const s = String(val);
+  if (!s || s.length > 128 || s !== s.trim()) return false;
+  return /^[\x21-\x7E]+$/.test(s);
+}
+
+function normalizeEmail(raw) {
+  if (typeof raw !== 'string') return '';
+  const clean = raw.trim().toLowerCase();
+  if (!clean || clean.length > 255 || /\s/.test(clean) || !clean.includes('@')) return '';
+  return clean;
+}
+
+/**
+ * Идемпотентная фиксация привязки SSO в локальной БД без перезаписи чужих или изменённых external_id.
+ */
+async function linkUserIdempotently(userId, externalUserId, externalEmail) {
+  return db.withTransaction(async (client) => {
+    const byUser = await client.query(
+      'SELECT id, user_id, external_user_id FROM sso_links WHERE user_id = $1 AND provider = $2 FOR UPDATE',
+      [userId, PROVIDER_LABSPACE]
+    );
+    if (byUser.rows.length > 0) {
+      const existing = byUser.rows[0];
+      if (existing.external_user_id === externalUserId) {
+        if (externalEmail) {
+          await client.query(
+            'UPDATE sso_links SET external_email = $1 WHERE id = $2',
+            [externalEmail.slice(0, 255), existing.id]
+          );
+        }
+        return { linked: true, already_linked: true, conflict: false };
+      }
+      return { linked: false, already_linked: false, conflict: true, reason: 'user_already_linked' };
+    }
+
+    const byExt = await client.query(
+      'SELECT id, user_id FROM sso_links WHERE provider = $1 AND external_user_id = $2 FOR UPDATE',
+      [PROVIDER_LABSPACE, externalUserId]
+    );
+    if (byExt.rows.length > 0) {
+      if (parseInt(byExt.rows[0].user_id, 10) !== parseInt(userId, 10)) {
+        return { linked: false, already_linked: false, conflict: true, reason: 'external_id_already_linked' };
+      }
+      return { linked: true, already_linked: true, conflict: false };
+    }
+
+    await client.query(
+      `INSERT INTO sso_links (user_id, provider, external_user_id, external_email)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT DO NOTHING`,
+      [userId, PROVIDER_LABSPACE, externalUserId, String(externalEmail || '').slice(0, 255)]
+    );
+
+    const verifyRes = await client.query(
+      'SELECT user_id, external_user_id FROM sso_links WHERE user_id = $1 AND provider = $2',
+      [userId, PROVIDER_LABSPACE]
+    );
+    if (verifyRes.rows.length > 0 && verifyRes.rows[0].external_user_id === externalUserId) {
+      return { linked: true, already_linked: false, conflict: false };
+    }
+    return { linked: false, already_linked: false, conflict: true, reason: 'conflict' };
+  });
+}
+
+/**
+ * Исходящее автосопряжение: отправляет в LabSpace (POST /accounts/sso/link-by-email/)
+ * email и id пользователя DocFlow; при совпадении почты сохраняет связку на обеих сторонах.
+ */
+async function syncUserSsoLinkByEmail({ userId, email, forceIfLinked = false }) {
+  if (!isSsoConfigured()) {
+    return { status: 'disabled', linked: false };
+  }
+
+  const parsedUserId = parseInt(userId, 10);
+  const cleanEmail = normalizeEmail(email);
+  if (isNaN(parsedUserId) || parsedUserId <= 0 || !cleanEmail) {
+    return { status: 'invalid_input', linked: false };
+  }
+
+  try {
+    const existingRes = await db.query(
+      'SELECT external_user_id FROM sso_links WHERE user_id = $1 AND provider = $2',
+      [parsedUserId, PROVIDER_LABSPACE]
+    );
+    if (existingRes.rows.length > 0 && !forceIfLinked) {
+      return {
+        status: 'already_linked',
+        linked: true,
+        external_user_id: existingRes.rows[0].external_user_id
+      };
+    }
+
+    const cfg = getSsoConfig();
+    const resp = await fetch(`${cfg.labspaceInternalUrl}/accounts/sso/link-by-email/`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.docflowClientSecret}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      body: JSON.stringify({
+        email: cleanEmail,
+        external_id: String(parsedUserId)
+      }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(3000)
+    });
+
+    const rawText = await resp.text();
+    let payload = null;
+    if (rawText && Buffer.byteLength(rawText, 'utf8') <= 8192) {
+      try {
+        payload = JSON.parse(rawText);
+      } catch (e) {
+        payload = null;
+      }
+    }
+
+    if (resp.status === 409) {
+      return {
+        status: 'conflict',
+        linked: false,
+        reason: payload?.reason || 'conflict'
+      };
+    }
+
+    if (resp.status !== 200 || !payload || typeof payload !== 'object') {
+      return {
+        status: 'unavailable',
+        linked: false,
+        httpStatus: resp.status
+      };
+    }
+
+    if (payload.linked !== true) {
+      return {
+        status: 'not_found',
+        linked: false,
+        reason: payload.reason || 'not_found'
+      };
+    }
+
+    const extId = String(payload.external_user_id || '');
+    if (!isValidExternalId(extId)) {
+      return { status: 'unavailable', linked: false };
+    }
+
+    const saveRes = await linkUserIdempotently(parsedUserId, extId, cleanEmail);
+    if (saveRes.conflict) {
+      return {
+        status: 'conflict',
+        linked: false,
+        reason: saveRes.reason || 'local_conflict'
+      };
+    }
+
+    return {
+      status: 'linked',
+      linked: true,
+      already_linked: Boolean(saveRes.already_linked),
+      external_user_id: extId
+    };
+  } catch (err) {
+    console.warn(`[SSO] Outgoing link-by-email skipped/unavailable for user #${parsedUserId}: ${err.message}`);
+    return { status: 'unavailable', linked: false };
+  }
+}
+
 function parseCookie(req, name) {
   const raw = req.headers.cookie;
   if (!raw) return '';
@@ -405,6 +575,87 @@ router.post('/link', authenticateToken, async (req, res) => {
   }
 });
 
+// POST /api/sso/link-by-email - Входящий сервер-сервер запрос от LabSpace при создании пользователя
+router.post('/link-by-email', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!isSsoConfigured()) {
+    return res.status(404).end();
+  }
+
+  const cfg = getSsoConfig();
+  const expectedAuth = `Bearer ${cfg.labspaceClientSecret}`;
+  if (!constantTimeEqual(req.headers.authorization || '', expectedAuth)) {
+    return res.status(401).json({ error: 'invalid_client' });
+  }
+
+  const cleanEmail = normalizeEmail(req.body?.email);
+  const externalId = typeof req.body?.external_id === 'string' || typeof req.body?.external_id === 'number'
+    ? String(req.body.external_id)
+    : '';
+  if (!cleanEmail || !isValidExternalId(externalId)) {
+    return res.status(400).json({ error: 'invalid_request' });
+  }
+
+  try {
+    const userRes = await db.query(
+      'SELECT id, email FROM users WHERE LOWER(TRIM(email)) = $1 LIMIT 1',
+      [cleanEmail]
+    );
+    if (userRes.rows.length === 0) {
+      return res.json({ linked: false, reason: 'not_found' });
+    }
+
+    const user = userRes.rows[0];
+    const saveRes = await linkUserIdempotently(user.id, externalId, cleanEmail);
+    if (saveRes.conflict) {
+      return res.status(409).json({
+        linked: false,
+        reason: 'conflict',
+        error: saveRes.reason || 'conflict'
+      });
+    }
+
+    return res.json({
+      linked: true,
+      already_linked: Boolean(saveRes.already_linked),
+      external_user_id: String(user.id),
+      email: user.email
+    });
+  } catch (err) {
+    console.error('[SSO] Incoming link-by-email error:', err);
+    return res.status(500).json({ error: 'server_error' });
+  }
+});
+
+// POST /api/sso/admin/sync-user/:id - Ручная синхронизация привязки SSO по email администратором
+router.post('/admin/sync-user/:id', authenticateToken, requireAdmin, async (req, res) => {
+  const userId = parseInt(req.params.id, 10);
+  if (isNaN(userId) || userId <= 0) {
+    return res.status(400).json({ error: 'Некорректный ID пользователя' });
+  }
+
+  try {
+    const userRes = await db.query('SELECT id, email, full_name FROM users WHERE id = $1', [userId]);
+    if (userRes.rows.length === 0) {
+      return res.status(404).json({ error: 'Пользователь не найден' });
+    }
+    const user = userRes.rows[0];
+    const ssoSync = await syncUserSsoLinkByEmail({
+      userId: user.id,
+      email: user.email,
+      forceIfLinked: true
+    });
+    return res.json({
+      success: true,
+      user_id: user.id,
+      sso_sync: ssoSync
+    });
+  } catch (err) {
+    console.error('[SSO] Admin sync-user error:', err);
+    return res.status(500).json({ error: 'Ошибка синхронизации SSO' });
+  }
+});
+
 // POST /api/sso/admin/link - Привязка администратором вручную
 router.post('/admin/link', authenticateToken, requireAdmin, async (req, res) => {
   const userId = parseInt(req.body?.user_id, 10);
@@ -433,5 +684,7 @@ router.post('/admin/link', authenticateToken, requireAdmin, async (req, res) => 
     return res.status(500).json({ error: 'Ошибка привязки аккаунта' });
   }
 });
+
+router.syncUserSsoLinkByEmail = syncUserSsoLinkByEmail;
 
 module.exports = router;

@@ -340,6 +340,7 @@ app.get('/api/permissions', authenticateToken, async (req, res) => {
 // Modular Routes Registration
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/sso', require('./routes/sso'));
+app.use('/api/admin/system-mail', require('./routes/system_mail'));
 app.use('/api/users', require('./routes/users'));
 app.use('/api/projects', require('./routes/projects'));
 app.use('/api/directions', require('./routes/directions'));

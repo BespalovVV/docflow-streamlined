@@ -32,8 +32,15 @@ async function run() {
   const expectedDocflowSecret = crypto.randomBytes(32).toString('base64url');
   const expectedLabspaceSecret = crypto.randomBytes(32).toString('base64url');
   const labspaceCodes = new Map();
+  const labspaceUsersByEmail = new Map([
+    ['labspace_match@example.test', { id: 'ls_101', email: 'labspace_match@example.test' }],
+    ['labspace_second@example.test', { id: 'ls_102', email: 'labspace_second@example.test' }],
+    ['labspace_conflict@example.test', { id: 'ls_103', email: 'labspace_conflict@example.test', existingExternalId: '999999' }]
+  ]);
+  const labspaceLinks = new Map(); // userId -> external_id
 
   const labspaceMock = express();
+  labspaceMock.use(express.json());
   labspaceMock.use(express.urlencoded({ extended: false }));
   labspaceMock.post('/accounts/sso/code/exchange/', (req, res) => {
     const expectedAuth = `Bearer ${expectedDocflowSecret}`;
@@ -49,6 +56,31 @@ async function run() {
     return res.json({ sub: rec.sub, email: rec.email, amr: ['totp'] });
   });
 
+  labspaceMock.post('/accounts/sso/link-by-email/', (req, res) => {
+    const expectedAuth = `Bearer ${expectedDocflowSecret}`;
+    if (req.headers.authorization !== expectedAuth) {
+      return res.status(401).json({ error: 'invalid_client' });
+    }
+    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+    const externalId = String(req.body?.external_id || '').trim();
+    if (!cleanEmail || !externalId) {
+      return res.status(400).json({ error: 'invalid_request' });
+    }
+    const lsUser = labspaceUsersByEmail.get(cleanEmail);
+    if (!lsUser) {
+      return res.json({ linked: false, reason: 'not_found' });
+    }
+    const bound = labspaceLinks.get(lsUser.id) || lsUser.existingExternalId || null;
+    if (bound) {
+      if (bound === externalId) {
+        return res.json({ linked: true, already_linked: true, external_user_id: lsUser.id, email: lsUser.email });
+      }
+      return res.status(409).json({ linked: false, reason: 'conflict' });
+    }
+    labspaceLinks.set(lsUser.id, externalId);
+    return res.json({ linked: true, already_linked: false, external_user_id: lsUser.id, email: lsUser.email });
+  });
+
   const mockSrv = await startServer(labspaceMock);
 
   // Сохраняем исходные env
@@ -62,6 +94,7 @@ async function run() {
 
   let docflowSrv = null;
   let createdAdminId = null;
+  const createdUserIds = [];
 
   try {
     // Настраиваем env до подключения роутера
@@ -72,10 +105,12 @@ async function run() {
     delete process.env.SSO_ALLOW_HTTP;
 
     const ssoRouter = require('../routes/sso');
+    const usersRouter = require('../routes/users');
     const docflowApp = express();
     docflowApp.use(express.json());
     docflowApp.use(express.urlencoded({ extended: true }));
     docflowApp.use('/api/sso', ssoRouter);
+    docflowApp.use('/api/users', usersRouter);
     docflowSrv = await startServer(docflowApp);
 
     // Проверка конфигурации: неполная / http без SSO_ALLOW_HTTP должна отключать SSO
@@ -216,8 +251,160 @@ async function run() {
     );
     assert.equal(labspaceCodes.size, 0, 'Код на стороне LabSpace должен быть погашен');
 
+    // 4. Автосопряжение по email (входящий POST /api/sso/link-by-email и исходящий при POST/PATCH /api/users)
+    const adminQ = await db.query("SELECT id, email, role, full_name FROM users WHERE role = 'ADMIN' ORDER BY id ASC LIMIT 1");
+    assert.ok(adminQ.rows.length > 0, 'В БД должен быть ADMIN для теста управления пользователями');
+    const adminUser = adminQ.rows[0];
+    const adminToken = jwt.sign(
+      { id: adminUser.id, email: adminUser.email, role: 'ADMIN', full_name: adminUser.full_name },
+      JWT_SECRET,
+      { expiresIn: '5m' }
+    );
+
+    // 4.1 Исходящее сопряжение: пользователь создан в DocFlow, email уже есть в LabSpace
+    const createMatchedRes = await fetch(`${docflowSrv.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'labspace_match@example.test',
+        password: 'StrongPassword2026!',
+        full_name: 'Matched SSO User',
+        role: 'USER'
+      })
+    });
+    assert.equal(createMatchedRes.status, 201);
+    const matchedUser = await createMatchedRes.json();
+    createdUserIds.push(matchedUser.id);
+    assert.equal(matchedUser.sso_linked, true);
+    assert.equal(matchedUser.sso_sync?.status, 'linked');
+    assert.equal(matchedUser.sso_sync?.external_user_id, 'ls_101');
+    assert.equal(labspaceLinks.get('ls_101'), String(matchedUser.id));
+
+    const dfLinkRow = await db.query('SELECT external_user_id FROM sso_links WHERE user_id = $1 AND provider = $2', [matchedUser.id, 'labspace']);
+    assert.equal(dfLinkRow.rows[0]?.external_user_id, 'ls_101');
+
+    // 4.2 Исходящее сопряжение: email ещё НЕТ в LabSpace -> not_found, затем обновление email связывает аккаунт
+    const createUnmatchedRes = await fetch(`${docflowSrv.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'not_in_labspace_yet@example.test',
+        password: 'StrongPassword2026!',
+        full_name: 'Pending SSO User',
+        role: 'USER'
+      })
+    });
+    assert.equal(createUnmatchedRes.status, 201);
+    const unmatchedUser = await createUnmatchedRes.json();
+    createdUserIds.push(unmatchedUser.id);
+    assert.equal(unmatchedUser.sso_linked, false);
+    assert.equal(unmatchedUser.sso_sync?.status, 'not_found');
+
+    const patchEmailRes = await fetch(`${docflowSrv.baseUrl}/api/users/${unmatchedUser.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'labspace_second@example.test' })
+    });
+    assert.equal(patchEmailRes.status, 200);
+    const patchedUser = await patchEmailRes.json();
+    assert.equal(patchedUser.sso_linked, true);
+    assert.equal(patchedUser.sso_sync?.status, 'linked');
+    assert.equal(labspaceLinks.get('ls_102'), String(unmatchedUser.id));
+
+    // 4.3 Ручная синхронизация восстанавливает одностороннюю связку (half-linked) без ошибки
+    await db.query('DELETE FROM sso_links WHERE user_id = $1 AND provider = $2', [unmatchedUser.id, 'labspace']);
+    const manualSyncRes = await fetch(`${docflowSrv.baseUrl}/api/sso/admin/sync-user/${unmatchedUser.id}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` }
+    });
+    assert.equal(manualSyncRes.status, 200);
+    const manualSyncJson = await manualSyncRes.json();
+    assert.equal(manualSyncJson.sso_sync?.status, 'linked');
+    assert.equal(manualSyncJson.sso_sync?.already_linked, false);
+    const restoredLink = await db.query('SELECT external_user_id FROM sso_links WHERE user_id = $1 AND provider = $2', [unmatchedUser.id, 'labspace']);
+    assert.equal(restoredLink.rows[0]?.external_user_id, 'ls_102');
+
+    // 4.4 Конфликт 409 со стороны LabSpace не срывает создание пользователя
+    const createConflictRes = await fetch(`${docflowSrv.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'labspace_conflict@example.test',
+        password: 'StrongPassword2026!',
+        full_name: 'Conflict SSO User',
+        role: 'USER'
+      })
+    });
+    assert.equal(createConflictRes.status, 201);
+    const conflictUser = await createConflictRes.json();
+    createdUserIds.push(conflictUser.id);
+    assert.equal(conflictUser.sso_linked, false);
+    assert.equal(conflictUser.sso_sync?.status, 'conflict');
+
+    // 4.5 Входящий POST /api/sso/link-by-email от LabSpace
+    const createReverseUserRes = await fetch(`${docflowSrv.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'reverse_link_user@example.test',
+        password: 'StrongPassword2026!',
+        full_name: 'Reverse SSO User',
+        role: 'USER'
+      })
+    });
+    assert.equal(createReverseUserRes.status, 201);
+    const reverseUser = await createReverseUserRes.json();
+    createdUserIds.push(reverseUser.id);
+
+    const badInSecret = await fetch(`${docflowSrv.baseUrl}/api/sso/link-by-email`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer invalid_secret_12345678901234567890123456', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'reverse_link_user@example.test', external_id: 'ls_777' })
+    });
+    assert.equal(badInSecret.status, 401);
+
+    const unknownInEmail = await fetch(`${docflowSrv.baseUrl}/api/sso/link-by-email`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${expectedLabspaceSecret}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'missing_in_docflow@example.test', external_id: 'ls_777' })
+    });
+    assert.equal(unknownInEmail.status, 200);
+    assert.deepEqual(await unknownInEmail.json(), { linked: false, reason: 'not_found' });
+
+    const okInLink = await fetch(`${docflowSrv.baseUrl}/api/sso/link-by-email`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${expectedLabspaceSecret}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: ' REVERSE_LINK_USER@example.test ', external_id: 'ls_777' })
+    });
+    assert.equal(okInLink.status, 200);
+    const okInJson = await okInLink.json();
+    assert.equal(okInJson.linked, true);
+    assert.equal(okInJson.already_linked, false);
+    assert.equal(okInJson.external_user_id, String(reverseUser.id));
+
+    // Повторный вызов с тем же external_id идемпотентен
+    const repeatInLink = await fetch(`${docflowSrv.baseUrl}/api/sso/link-by-email`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${expectedLabspaceSecret}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'reverse_link_user@example.test', external_id: 'ls_777' })
+    });
+    assert.equal(repeatInLink.status, 200);
+    assert.equal((await repeatInLink.json()).already_linked, true);
+
+    // Попытка перезаписать другой external_id -> 409 conflict
+    const conflictInLink = await fetch(`${docflowSrv.baseUrl}/api/sso/link-by-email`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${expectedLabspaceSecret}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'reverse_link_user@example.test', external_id: 'ls_888' })
+    });
+    assert.equal(conflictInLink.status, 409);
+
     console.log('SSO_LABSPACE_INTEGRATION_OK: all checks passed');
   } finally {
+    if (createdUserIds.length > 0) {
+      await db.query('DELETE FROM sso_links WHERE user_id = ANY($1::int[])', [createdUserIds]).catch(() => {});
+      await db.query('DELETE FROM users WHERE id = ANY($1::int[])', [createdUserIds]).catch(() => {});
+    }
     if (createdAdminId) {
       await db.query('UPDATE users SET totp_enabled = FALSE WHERE id = $1', [createdAdminId]).catch(() => {});
     }

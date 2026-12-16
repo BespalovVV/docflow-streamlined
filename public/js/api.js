@@ -88,6 +88,53 @@ const API = {
     return this.request('/api/auth/me');
   },
 
+  // Password Reset (OAuth2 Email)
+  getPasswordResetStatus() {
+    return this.request('/api/auth/password-reset/status');
+  },
+
+  requestPasswordReset(email) {
+    return this.request('/api/auth/password-reset/request', {
+      method: 'POST',
+      body: { email }
+    });
+  },
+
+  validatePasswordResetToken(token) {
+    return this.request(`/api/auth/password-reset/validate?token=${encodeURIComponent(token || '')}`);
+  },
+
+  confirmPasswordReset(token, newPassword) {
+    return this.request('/api/auth/password-reset/confirm', {
+      method: 'POST',
+      body: { token, newPassword }
+    });
+  },
+
+  // System Mail OAuth2 (Admin)
+  getSystemMailStatus() {
+    return this.request('/api/admin/system-mail/status');
+  },
+
+  startSystemMailOAuth() {
+    return this.request('/api/admin/system-mail/oauth/start', {
+      method: 'POST'
+    });
+  },
+
+  disconnectSystemMailOAuth() {
+    return this.request('/api/admin/system-mail/oauth/disconnect', {
+      method: 'POST'
+    });
+  },
+
+  sendSystemMailTest(to) {
+    return this.request('/api/admin/system-mail/test', {
+      method: 'POST',
+      body: { to }
+    });
+  },
+
   // SSO (DocFlow <-> LabSpace)
   getSsoConfig() {
     return this.request('/api/sso/config');
@@ -118,6 +165,12 @@ const API = {
 
   resetUser2FA(id) {
     return this.request(`/api/users/${id}/reset-2fa`, {
+      method: 'POST'
+    });
+  },
+
+  syncUserSso(id) {
+    return this.request(`/api/sso/admin/sync-user/${parseInt(id, 10)}`, {
       method: 'POST'
     });
   },

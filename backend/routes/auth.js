@@ -1,12 +1,14 @@
 const express = require('express');
 const router = express.Router();
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const db = require('../db');
 const { JWT_SECRET, authenticateToken, authenticateTokenOptional, invalidateUserCache } = require('../middleware/auth');
-const { loginRateLimiter, twoFaRateLimiter } = require('../middleware/rateLimiter');
+const { loginRateLimiter, twoFaRateLimiter, passwordResetRateLimiter } = require('../middleware/rateLimiter');
 const { encrypt, decryptStrict } = require('../utils/crypto');
 const { appCache } = require('../utils/cache');
+const systemMailer = require('../utils/system_mailer');
 const {
   generateSecret,
   verifyTotp,
@@ -372,6 +374,230 @@ router.get('/me', authenticateToken, async (req, res) => {
   } catch (err) {
     console.error('Auth/me error:', err);
     res.status(500).json({ error: 'Ошибка получения профиля' });
+  }
+});
+
+// ==============================================================================
+// ВОССТАНОВЛЕНИЕ ПАРОЛЯ ПО EMAIL (OAUTH2 SMTP)
+// ==============================================================================
+
+const RESET_TOKEN_RE = /^[A-Za-z0-9_-]{20,128}$/;
+
+function getResetTtlMinutes() {
+  const raw = parseInt(String(process.env.PASSWORD_RESET_TTL_MINUTES || '30'), 10);
+  if (!Number.isFinite(raw)) return 30;
+  return Math.min(120, Math.max(5, raw));
+}
+
+function hashResetToken(rawToken) {
+  return crypto.createHash('sha256').update(String(rawToken || ''), 'utf8').digest('hex');
+}
+
+function maskEmail(email) {
+  const clean = String(email || '').trim();
+  const atIdx = clean.indexOf('@');
+  if (atIdx <= 0) return '***';
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx + 1);
+  const visible = local.length <= 2 ? local[0] : local.slice(0, 2);
+  return `${visible}***@${domain}`;
+}
+
+function isValidEmailSyntax(email) {
+  const clean = String(email || '').trim();
+  if (!clean || clean.length > 255 || /\s/.test(clean)) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean);
+}
+
+// GET /api/auth/password-reset/status
+router.get('/password-reset/status', async (req, res) => {
+  try {
+    const enabled = await systemMailer.isSystemMailConfigured();
+    res.json({ enabled: Boolean(enabled) });
+  } catch (err) {
+    res.json({ enabled: false });
+  }
+});
+
+// POST /api/auth/password-reset/request
+router.post('/password-reset/request', passwordResetRateLimiter, async (req, res) => {
+  try {
+    const rawEmail = req.body && req.body.email ? String(req.body.email).trim().toLowerCase() : '';
+    if (!isValidEmailSyntax(rawEmail)) {
+      return res.status(400).json({ error: 'Укажите корректный адрес электронной почты' });
+    }
+
+    const enabled = await systemMailer.isSystemMailConfigured();
+    if (!enabled) {
+      return res.status(503).json({
+        error: 'Восстановление пароля по почте не настроено. Обратитесь к администратору.'
+      });
+    }
+
+    const neutralResponse = {
+      success: true,
+      message: 'Если учётная запись с таким email существует, на неё отправлена ссылка для сброса пароля.'
+    };
+
+    const userRes = await db.query(
+      'SELECT id, email, full_name FROM users WHERE LOWER(email) = $1 LIMIT 1',
+      [rawEmail]
+    );
+    if (userRes.rows.length === 0) {
+      return res.json(neutralResponse);
+    }
+
+    const user = userRes.rows[0];
+    const ttlMinutes = getResetTtlMinutes();
+    const rawToken = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = hashResetToken(rawToken);
+    const requestedIp = String(req.ip || req.socket?.remoteAddress || '').slice(0, 64);
+
+    const tokenId = await db.withTransaction(async (client) => {
+      await client.query(
+        "DELETE FROM password_reset_tokens WHERE expires_at < NOW() - INTERVAL '1 day'"
+      );
+      await client.query(
+        'UPDATE password_reset_tokens SET used_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND used_at IS NULL',
+        [user.id]
+      );
+      const insertRes = await client.query(
+        `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at, requested_ip)
+         VALUES ($1, $2, NOW() + ($3 * INTERVAL '1 minute'), $4)
+         RETURNING id`,
+        [user.id, tokenHash, ttlMinutes, requestedIp]
+      );
+      return insertRes.rows[0].id;
+    });
+
+    const resetUrl = `${systemMailer.getPublicAppOrigin(req)}/?reset_token=${encodeURIComponent(rawToken)}`;
+
+    try {
+      await systemMailer.sendPasswordResetEmail({
+        to: user.email,
+        fullName: user.full_name,
+        resetUrl,
+        ttlMinutes
+      });
+    } catch (mailErr) {
+      await db.query(
+        'UPDATE password_reset_tokens SET used_at = CURRENT_TIMESTAMP WHERE id = $1',
+        [tokenId]
+      ).catch(() => {});
+      console.error('[PasswordReset] Ошибка отправки письма восстановления для user_id=%s: %s', user.id, mailErr.message);
+      return res.status(503).json({
+        error: 'Не удалось отправить письмо восстановления. Попробуйте позже или обратитесь к администратору.'
+      });
+    }
+
+    return res.json(neutralResponse);
+  } catch (err) {
+    console.error('[PasswordReset] Request error:', err.message);
+    res.status(500).json({ error: 'Ошибка обработки запроса на восстановление пароля' });
+  }
+});
+
+// GET /api/auth/password-reset/validate?token=...
+router.get('/password-reset/validate', passwordResetRateLimiter, async (req, res) => {
+  try {
+    const rawToken = req.query && req.query.token ? String(req.query.token).trim() : '';
+    if (!RESET_TOKEN_RE.test(rawToken)) {
+      return res.status(400).json({
+        valid: false,
+        error: 'Ссылка для сброса пароля недействительна или истекла'
+      });
+    }
+
+    const tokenHash = hashResetToken(rawToken);
+    const resDb = await db.query(
+      `SELECT t.id, t.expires_at, u.email
+       FROM password_reset_tokens t
+       JOIN users u ON u.id = t.user_id
+       WHERE t.token_hash = $1
+         AND t.used_at IS NULL
+         AND t.expires_at > NOW()
+       LIMIT 1`,
+      [tokenHash]
+    );
+
+    if (resDb.rows.length === 0) {
+      return res.status(400).json({
+        valid: false,
+        error: 'Ссылка для сброса пароля недействительна или истекла'
+      });
+    }
+
+    const row = resDb.rows[0];
+    res.json({
+      valid: true,
+      emailMasked: maskEmail(row.email),
+      expiresAt: row.expires_at
+    });
+  } catch (err) {
+    console.error('[PasswordReset] Validate error:', err.message);
+    res.status(500).json({ valid: false, error: 'Ошибка проверки ссылки сброса пароля' });
+  }
+});
+
+// POST /api/auth/password-reset/confirm
+router.post('/password-reset/confirm', passwordResetRateLimiter, async (req, res) => {
+  try {
+    const rawToken = req.body && req.body.token ? String(req.body.token).trim() : '';
+    const newPassword = req.body && typeof req.body.newPassword === 'string' ? req.body.newPassword : '';
+
+    if (!RESET_TOKEN_RE.test(rawToken)) {
+      return res.status(400).json({ error: 'Ссылка для сброса пароля недействительна или истекла' });
+    }
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      return res.status(400).json({ error: 'Пароль должен содержать от 8 до 128 символов' });
+    }
+
+    const tokenHash = hashResetToken(rawToken);
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+
+    const updatedUserId = await db.withTransaction(async (client) => {
+      const tokRes = await client.query(
+        `SELECT id, user_id, used_at, expires_at
+         FROM password_reset_tokens
+         WHERE token_hash = $1
+         FOR UPDATE`,
+        [tokenHash]
+      );
+
+      if (tokRes.rows.length === 0) {
+        throw Object.assign(new Error('Ссылка для сброса пароля недействительна или истекла'), { status: 400 });
+      }
+
+      const tok = tokRes.rows[0];
+      if (tok.used_at || new Date(tok.expires_at).getTime() <= Date.now()) {
+        throw Object.assign(new Error('Ссылка для сброса пароля недействительна или истекла'), { status: 400 });
+      }
+
+      await client.query(
+        'UPDATE users SET password_hash = $1, token_version = COALESCE(token_version, 1) + 1 WHERE id = $2',
+        [passwordHash, tok.user_id]
+      );
+
+      await client.query(
+        'UPDATE password_reset_tokens SET used_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND used_at IS NULL',
+        [tok.user_id]
+      );
+
+      return tok.user_id;
+    });
+
+    invalidateUserCache(updatedUserId);
+
+    res.json({
+      success: true,
+      message: 'Пароль успешно изменён. Все прежние сессии завершены. Войдите с новым паролем и кодом 2FA.'
+    });
+  } catch (err) {
+    if (err.status) {
+      return res.status(err.status).json({ error: err.message });
+    }
+    console.error('[PasswordReset] Confirm error:', err.message);
+    res.status(500).json({ error: 'Ошибка сохранения нового пароля' });
   }
 });
 

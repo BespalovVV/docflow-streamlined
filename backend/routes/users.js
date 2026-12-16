@@ -4,6 +4,7 @@ const bcrypt = require('bcryptjs');
 const db = require('../db');
 const { authenticateToken, requireAdmin, invalidateUserCache } = require('../middleware/auth');
 const authRouter = require('./auth');
+const ssoRouter = require('./sso');
 const { getOrganizationTree, getSubordinateUserIds, wouldCreateHierarchyCycle, invalidateHierarchyCache } = require('../utils/hierarchy');
 
 // Вспомогательная проверка и разрешение отдела по справочнику departments
@@ -48,6 +49,9 @@ router.get('/', authenticateToken, async (req, res) => {
     const result = await db.query(`
       SELECT u.id, u.email, u.full_name, u.role, u.department, u.department_id, u.position, u.manager_id, u.avatar_url, u.created_at,
              u.totp_enabled, u.totp_verified_at,
+             EXISTS (
+               SELECT 1 FROM sso_links sl WHERE sl.user_id = u.id AND sl.provider = 'labspace'
+             ) AS sso_linked,
              m.full_name AS manager_name,
              m.email AS manager_email,
              COUNT(s.id)::int AS direct_subordinates_count
@@ -59,7 +63,7 @@ router.get('/', authenticateToken, async (req, res) => {
     `);
     const rows = isAdmin
       ? result.rows
-      : result.rows.map(({ totp_enabled, totp_verified_at, ...publicFields }) => publicFields);
+      : result.rows.map(({ totp_enabled, totp_verified_at, sso_linked, ...publicFields }) => publicFields);
     res.json(rows);
   } catch (err) {
     res.status(500).json({ error: 'Ошибка загрузки пользователей: ' + err.message });
@@ -388,7 +392,17 @@ router.post('/', authenticateToken, requireAdmin, async (req, res) => {
     ]);
 
     invalidateHierarchyCache();
-    res.status(201).json(result.rows[0]);
+    const createdUser = result.rows[0];
+    const ssoSync = await ssoRouter.syncUserSsoLinkByEmail({
+      userId: createdUser.id,
+      email: createdUser.email,
+      forceIfLinked: false
+    });
+    res.status(201).json({
+      ...createdUser,
+      sso_linked: Boolean(ssoSync.linked),
+      sso_sync: ssoSync
+    });
   } catch (err) {
     res.status(500).json({ error: 'Ошибка создания пользователя: ' + err.message });
   }
@@ -518,6 +532,16 @@ router.patch('/:id', authenticateToken, requireAdmin, async (req, res) => {
     invalidateHierarchyCache();
 
     const updatedUser = result.rows[0];
+    if (updatedUser.email && updatedUser.email !== targetUser.email) {
+      const ssoSync = await ssoRouter.syncUserSsoLinkByEmail({
+        userId: targetId,
+        email: updatedUser.email,
+        forceIfLinked: false
+      });
+      updatedUser.sso_sync = ssoSync;
+      updatedUser.sso_linked = Boolean(ssoSync.linked);
+    }
+
     if (targetId === parseInt(req.user.id, 10)) {
       const freshRes = await db.query(`${authRouter.USER_WITH_ROLE_SQL} WHERE u.id = $1`, [targetId]);
       if (freshRes.rows.length > 0) {

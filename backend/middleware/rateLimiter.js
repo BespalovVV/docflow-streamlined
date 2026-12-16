@@ -119,5 +119,15 @@ module.exports = {
     windowMs: 5 * 60 * 1000,
     max: 10,
     message: 'Слишком много попыток ввода кода 2FA. Подождите 5 минут перед следующей попыткой.'
+  }),
+  passwordResetRateLimiter: createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 15,
+    secondaryMax: 5,
+    keyGenerator: (req) => {
+      const email = req.body && req.body.email ? String(req.body.email).trim().toLowerCase() : '';
+      return email || null;
+    },
+    message: 'Слишком много запросов на восстановление пароля. Подождите 15 минут перед следующей попыткой.'
   })
 };
