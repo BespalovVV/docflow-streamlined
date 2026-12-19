@@ -472,25 +472,61 @@ router.post('/create', authenticateToken, async (req, res) => {
   }
 });
 
-// GET /api/documents/folders - List document folders tree
+// GET /api/documents/folders - List document folders tree (isolated for non-admins)
 router.get('/folders', authenticateToken, async (req, res) => {
   try {
-    const docCatsRes = await db.query("SELECT DISTINCT TRIM(category) AS cat FROM documents WHERE category IS NOT NULL AND TRIM(category) != '' AND TRIM(category) != 'Мой диск'");
-    for (const row of docCatsRes.rows) {
-      const existsRes = await db.query(
-        'SELECT id FROM document_folders WHERE LOWER(name) = LOWER($1) AND parent_id IS NULL LIMIT 1',
-        [row.cat]
-      );
-      if (existsRes.rows.length === 0) {
-        await db.query('INSERT INTO document_folders (name) VALUES ($1)', [row.cat]).catch(() => {});
+    const isAdmin = req.user.role === 'ADMIN' || req.user.role_code === 'admin';
+
+    if (isAdmin) {
+      const docCatsRes = await db.query("SELECT DISTINCT TRIM(category) AS cat FROM documents WHERE category IS NOT NULL AND TRIM(category) != '' AND TRIM(category) != 'Мой диск'");
+      for (const row of docCatsRes.rows) {
+        const existsRes = await db.query(
+          'SELECT id FROM document_folders WHERE LOWER(name) = LOWER($1) AND parent_id IS NULL LIMIT 1',
+          [row.cat]
+        );
+        if (existsRes.rows.length === 0) {
+          await db.query('INSERT INTO document_folders (name) VALUES ($1)', [row.cat]).catch(() => {});
+        }
       }
+
+      const foldersRes = await db.query(`
+        SELECT id, name, parent_id, created_by, created_at
+        FROM document_folders
+        ORDER BY name ASC
+      `);
+      return res.json(foldersRes.rows);
     }
 
+    const subordinateIds = await getSubordinateUserIds(req.user.id);
+    const allowedOwnerIds = [parseInt(req.user.id, 10), ...subordinateIds];
+
     const foldersRes = await db.query(`
-      SELECT id, name, parent_id, created_by, created_at
-      FROM document_folders
+      WITH RECURSIVE visible_seed AS (
+        SELECT id
+        FROM document_folders f
+        WHERE f.created_by IS NULL
+           OR f.created_by = ANY($2::int[])
+           OR EXISTS (
+             SELECT 1
+             FROM documents d
+             LEFT JOIN document_permissions dp ON dp.document_id = d.id AND dp.user_id = $1
+             WHERE d.folder_id = f.id
+               AND (d.created_by = ANY($2::int[]) OR dp.id IS NOT NULL OR d.is_public = TRUE)
+           )
+      ),
+      visible_tree AS (
+        SELECT f.id, f.name, f.parent_id, f.created_by, f.created_at
+        FROM document_folders f
+        JOIN visible_seed vs ON vs.id = f.id
+        UNION
+        SELECT p.id, p.name, p.parent_id, p.created_by, p.created_at
+        FROM document_folders p
+        JOIN visible_tree vt ON vt.parent_id = p.id
+      )
+      SELECT DISTINCT id, name, parent_id, created_by, created_at
+      FROM visible_tree
       ORDER BY name ASC
-    `);
+    `, [req.user.id, allowedOwnerIds]);
     res.json(foldersRes.rows);
   } catch (err) {
     res.status(500).json({ error: 'Ошибка загрузки папок' });

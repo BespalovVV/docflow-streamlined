@@ -157,19 +157,26 @@ function getPublicAppOrigin(req) {
     return explicitOrigin;
   }
 
+  const corsCandidates = String(process.env.CORS_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map(s => normalizeHttpOrigin(s))
+    .filter(Boolean);
+  const corsSet = new Set(corsCandidates);
+
   if (req && typeof req.get === 'function') {
     const host = stripHeaderCrlf(req.get('host') || '');
     if (host && !/[\\/@\s]/.test(host)) {
       const proto = req.protocol === 'https' || req.secure ? 'https' : 'http';
       const reqOrigin = normalizeHttpOrigin(`${proto}://${host}`);
-      if (reqOrigin) return reqOrigin;
+      if (reqOrigin) {
+        // В production защищаемся от Host Header Poisoning: принимаем только origin из CORS_ALLOWED_ORIGINS
+        if (process.env.NODE_ENV !== 'production' || corsSet.has(reqOrigin)) {
+          return reqOrigin;
+        }
+      }
     }
   }
 
-  const corsCandidates = String(process.env.CORS_ALLOWED_ORIGINS || '')
-    .split(',')
-    .map(s => normalizeHttpOrigin(s))
-    .filter(Boolean);
   if (corsCandidates.length > 0) {
     return corsCandidates[0];
   }
@@ -467,6 +474,7 @@ async function getSystemMailDiagnosticStatus(req = null) {
     refreshTokenSource: refreshInfo.source,
     oauthUpdatedAt: refreshInfo.updatedAt,
     redirectUri: getOAuthRedirectUri(req),
+    hasExplicitPublicUrl: Boolean(normalizeHttpOrigin(process.env.APP_PUBLIC_URL)),
     missingFields
   };
 }

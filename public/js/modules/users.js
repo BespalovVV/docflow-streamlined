@@ -138,7 +138,7 @@ window.UsersModule = (function() {
         renderListView(contentArea, users, cachedDepartments, isAdmin, currentUser, containerEl);
       }
     } catch (err) {
-      contentArea.innerHTML = `<div class="form-error">Ошибка загрузки участников: ${err.message}</div>`;
+      contentArea.innerHTML = `<div class="form-error">Ошибка загрузки участников: ${AppState.escapeHtml(err.message)}</div>`;
     }
   }
 

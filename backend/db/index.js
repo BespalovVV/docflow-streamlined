@@ -1,4 +1,5 @@
 const { Pool } = require('pg');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const bcrypt = require('bcryptjs');
@@ -198,15 +199,31 @@ async function initDb() {
       ON CONFLICT (role_id, permission_id) DO NOTHING
     `);
 
-    const adminHash = await bcrypt.hash('admin123', 10);
-
+    const isProdNoDemo = process.env.NODE_ENV === 'production' && process.env.SEED_DEMO_DATA !== '1';
     const hasAdminRes = await client.query("SELECT 1 FROM users WHERE id = 1 OR role = 'ADMIN' LIMIT 1");
     if (hasAdminRes.rows.length === 0) {
+      let initialAdminPassword = 'admin123';
+      let generatedAdminPassword = null;
+      const envInitPass = String(process.env.INITIAL_ADMIN_PASSWORD || '').trim();
+      if (envInitPass.length >= 8) {
+        initialAdminPassword = envInitPass;
+      } else if (isProdNoDemo) {
+        generatedAdminPassword = crypto.randomBytes(12).toString('base64url');
+        initialAdminPassword = generatedAdminPassword;
+      }
+      const adminHash = await bcrypt.hash(initialAdminPassword, 10);
       await client.query(`
         INSERT INTO users (id, email, password_hash, full_name, role, department) VALUES
         (1, 'admin@docflow.local', $1, 'Администратор Системы', 'ADMIN', 'Управление')
         ON CONFLICT (email) DO NOTHING
       `, [adminHash]);
+      if (generatedAdminPassword) {
+        console.warn('========================================================================');
+        console.warn('[Bootstrap Security] Создан первичный администратор admin@docflow.local');
+        console.warn(`[Bootstrap Security] Сгенерированный одноразовый пароль: ${generatedAdminPassword}`);
+        console.warn('[Bootstrap Security] Войдите, настройте 2FA и смените пароль!');
+        console.warn('========================================================================');
+      }
     }
     await client.query("SELECT setval('users_id_seq', GREATEST((SELECT COALESCE(MAX(id), 1) FROM users), 1))");
 
@@ -220,35 +237,37 @@ async function initDb() {
       WHERE role_id IS NULL
     `);
 
-    // Ensure Test Users exist only on fresh empty DB (do not overwrite renamed admin email)
-    try {
-      const existingCntRes = await client.query('SELECT COUNT(*)::int AS cnt FROM users');
-      if ((existingCntRes.rows[0]?.cnt || 0) <= 1) {
-        const testHash = await bcrypt.hash('Test1234!', 10);
+    // Ensure Test Users exist only on non-production fresh DB (or explicit SEED_DEMO_DATA=1)
+    if (!isProdNoDemo) {
+      try {
+        const existingCntRes = await client.query('SELECT COUNT(*)::int AS cnt FROM users');
+        if ((existingCntRes.rows[0]?.cnt || 0) <= 1) {
+          const testHash = await bcrypt.hash('Test1234!', 10);
 
-        await client.query(`
-          INSERT INTO users (email, password_hash, full_name, role, department, position) VALUES
-          ('ivanov@docflow.local', $1, 'Иван Иванов', 'USER', 'Отдел разработки', 'Ведущий разработчик'),
-          ('petrova@docflow.local', $1, 'Анна Петрова', 'USER', 'Юридический отдел', 'Юрист'),
-          ('sidorov@docflow.local', $1, 'Алексей Сидоров', 'USER', 'Бухгалтерия', 'Бухгалтер'),
-          ('kuznetsova@docflow.local', $1, 'Елена Кузнецова', 'USER', 'Маркетинг', 'Маркетолог'),
-          ('smirnov@docflow.local', $1, 'Дмитрий Смирнов', 'USER', 'Отдел продаж', 'Менеджер по продажам')
-          ON CONFLICT (email) DO UPDATE SET
-            full_name = EXCLUDED.full_name,
-            role = EXCLUDED.role,
-            department = EXCLUDED.department,
-            position = EXCLUDED.position;
-        `, [testHash]);
+          await client.query(`
+            INSERT INTO users (email, password_hash, full_name, role, department, position) VALUES
+            ('ivanov@docflow.local', $1, 'Иван Иванов', 'USER', 'Отдел разработки', 'Ведущий разработчик'),
+            ('petrova@docflow.local', $1, 'Анна Петрова', 'USER', 'Юридический отдел', 'Юрист'),
+            ('sidorov@docflow.local', $1, 'Алексей Сидоров', 'USER', 'Бухгалтерия', 'Бухгалтер'),
+            ('kuznetsova@docflow.local', $1, 'Елена Кузнецова', 'USER', 'Маркетинг', 'Маркетолог'),
+            ('smirnov@docflow.local', $1, 'Дмитрий Смирнов', 'USER', 'Отдел продаж', 'Менеджер по продажам')
+            ON CONFLICT (email) DO UPDATE SET
+              full_name = EXCLUDED.full_name,
+              role = EXCLUDED.role,
+              department = EXCLUDED.department,
+              position = EXCLUDED.position;
+          `, [testHash]);
 
-        await client.query(`
-          UPDATE users SET role_id = (SELECT id FROM roles WHERE code = 'admin') WHERE role = 'ADMIN';
-          UPDATE users SET role_id = (SELECT id FROM roles WHERE code = 'employee') WHERE role = 'USER' AND role_id IS NULL;
-          UPDATE users SET manager_id = 1 WHERE id != 1 AND manager_id IS NULL;
-        `);
-        console.log('[PostgreSQL] ✅ Seeded initial standard test users');
+          await client.query(`
+            UPDATE users SET role_id = (SELECT id FROM roles WHERE code = 'admin') WHERE role = 'ADMIN';
+            UPDATE users SET role_id = (SELECT id FROM roles WHERE code = 'employee') WHERE role = 'USER' AND role_id IS NULL;
+            UPDATE users SET manager_id = 1 WHERE id != 1 AND manager_id IS NULL;
+          `);
+          console.log('[PostgreSQL] ✅ Seeded initial standard test users');
+        }
+      } catch (errUsers) {
+        console.warn('[PostgreSQL] Notice during test users verification:', errUsers.message);
       }
-    } catch (errUsers) {
-      console.warn('[PostgreSQL] Notice during test users verification:', errUsers.message);
     }
 
     // Гарантируем наличие отделов в справочнике departments для всех непустых users.department
@@ -272,9 +291,9 @@ async function initDb() {
         AND u.department_id IS NULL;
     `).catch(() => {});
 
-    // Check if database needs seeding
+    // Check if database needs demo seeding (disabled in production unless SEED_DEMO_DATA=1)
     const res = await client.query('SELECT COUNT(*) FROM users');
-    if (parseInt(res.rows[0].count, 10) <= 6) {
+    if (!isProdNoDemo && parseInt(res.rows[0].count, 10) <= 6) {
       console.log('[PostgreSQL] Seeding initial sample data...');
       
       const adminHash = await bcrypt.hash('admin123', 10);

@@ -399,6 +399,105 @@ async function run() {
       console.log('  ✅ H-05: Выход из системы мгновенно отзывает JWT через token_version');
     }
 
+    // H-06: Отказ от передачи JWT через query string (?token=...)
+    {
+      const queryTokRes = await api(`/api/auth/me?token=${encodeURIComponent(tokenA)}`);
+      assert.equal(queryTokRes.status, 401, 'JWT в query string (?token=...) должен отклоняться (401)');
+      console.log('  ✅ H-06: Передача JWT в query string (?token=) заблокирована (401)');
+    }
+
+    // H-07: Блокировка опасных URL-схем (javascript:) в проектах и конференциях
+    {
+      const adminRes = await db.query("SELECT id, email, full_name FROM users WHERE role = 'ADMIN' ORDER BY id ASC LIMIT 1");
+      const adminUser = adminRes.rows[0];
+      const adminJwt = jwt.sign(
+        { id: adminUser.id, email: adminUser.email, full_name: adminUser.full_name, role: 'ADMIN', role_code: 'admin' },
+        JWT_SECRET,
+        { expiresIn: '1h' }
+      );
+
+      const badProj = await api('/api/projects', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'XSS Project', git_url: 'javascript:alert(1)' })
+      });
+      assert.equal(badProj.status, 400, 'Опасный git_url (javascript:) должен отклоняться (400)');
+
+      const badConf = await api('/api/conferences', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminJwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'XSS Conf',
+          start_time: new Date().toISOString(),
+          end_time: new Date(Date.now() + 3600000).toISOString(),
+          location_or_link: 'javascript:alert(1)'
+        })
+      });
+      assert.equal(badConf.status, 400, 'Опасный location_or_link (javascript:) должен отклоняться (400)');
+      console.log('  ✅ H-07: Опасные URL-схемы (javascript:) заблокированы в проектах и конференциях (400)');
+    }
+
+    // H-08: Блокировка импорта запрещённых вложений почты (.html) в Документы
+    {
+      const mailDir = path.join(UPLOADS_DIR, 'mail_attachments');
+      if (!fs.existsSync(mailDir)) fs.mkdirSync(mailDir, { recursive: true });
+      const badAttPath = path.join(mailDir, `audit_xss_${Date.now()}.html`);
+      fs.writeFileSync(badAttPath, '<script>alert(1)</script>');
+      created.tempFiles.push(badAttPath);
+
+      const mailIns = await db.query(
+        `INSERT INTO mail_messages (user_id, folder, sender_name, sender_email, recipient_email, subject, preview, body, is_read)
+         VALUES ($1, 'inbox', 'Sender', 's@example.test', 'a@example.test', 'Test', 'Test', 'Test', true)
+         RETURNING id`,
+        [userA.id]
+      );
+      const mailId = mailIns.rows[0].id;
+      const attIns = await db.query(
+        `INSERT INTO mail_attachments (mail_id, file_name, file_type, file_size, file_path)
+         VALUES ($1, 'payload.html', 'text/html', 25, $2)
+         RETURNING id`,
+        [mailId, badAttPath]
+      );
+      const attId = attIns.rows[0].id;
+
+      const impRes = await api(`/api/mail/attachments/${attId}/import`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenA}` }
+      });
+      assert.equal(impRes.status, 400, 'Импорт .html вложения из почты в Документы обязан возвращать 400');
+
+      await db.query('DELETE FROM mail_attachments WHERE id = $1', [attId]).catch(() => {});
+      await db.query('DELETE FROM mail_messages WHERE id = $1', [mailId]).catch(() => {});
+      console.log('  ✅ H-08: Импорт опасных вложений (.html) из почты в Документы заблокирован (400)');
+    }
+
+    // H-09: Изоляция приватных папок в GET /api/documents/folders
+    {
+      const secretFolderName = `PrivateFolder_${Date.now()}`;
+      const fCreate = await api('/api/documents/folders', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenA}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: secretFolderName })
+      });
+      assert.equal(fCreate.status, 201);
+      created.folderIds.push(fCreate.data.id);
+
+      // Создаём свежий токен для userB (предыдущий был отозван в H-05)
+      const freshBRes = await db.query('SELECT token_version FROM users WHERE id = $1', [userB.id]);
+      const freshTokenB = jwt.sign(
+        { id: userB.id, email: userB.email, full_name: userB.full_name, role: 'USER', role_code: 'employee', tv: Number(freshBRes.rows[0]?.token_version || 1) },
+        JWT_SECRET,
+        { expiresIn: '1h' }
+      );
+      const bFolders = await api('/api/documents/folders', {
+        headers: { Authorization: `Bearer ${freshTokenB}` }
+      });
+      assert.equal(bFolders.status, 200);
+      const leaked = (bFolders.data || []).some(f => f.name === secretFolderName);
+      assert.equal(leaked, false, 'Пользователь Б не должен видеть приватную папку пользователя А');
+      console.log('  ✅ H-09: Изоляция приватных папок в GET /api/documents/folders подтверждена');
+    }
+
     console.log('🎉 ВСЕ ТЕСТЫ БЕЗОПАСНОСТИ (P0/P1/P2) ПРОЙДЕНЫ УСПЕШНО!');
   } finally {
     for (const id of created.taskIds) {

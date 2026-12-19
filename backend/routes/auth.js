@@ -485,9 +485,8 @@ router.post('/password-reset/request', passwordResetRateLimiter, async (req, res
         [tokenId]
       ).catch(() => {});
       console.error('[PasswordReset] Ошибка отправки письма восстановления для user_id=%s: %s', user.id, mailErr.message);
-      return res.status(503).json({
-        error: 'Не удалось отправить письмо восстановления. Попробуйте позже или обратитесь к администратору.'
-      });
+      // Возвращаем тот же нейтральный 200, чтобы исключить user enumeration по коду 503 vs 200
+      return res.json(neutralResponse);
     }
 
     return res.json(neutralResponse);

@@ -22,9 +22,6 @@ function extractToken(req) {
   if (authHeader && authHeader.startsWith('Bearer ')) {
     return authHeader.split(' ')[1];
   }
-  if (req.method === 'GET' && req.query && req.query.token) {
-    return req.query.token;
-  }
   if (req.headers.cookie) {
     const match = req.headers.cookie.match(/(?:^|;\s*)docflow_token=([^;]+)/);
     if (match) {

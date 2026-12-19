@@ -1,9 +1,27 @@
 const crypto = require('crypto');
 
 const ALGORITHM = 'aes-256-gcm';
+const DEFAULT_INSECURE_KEY = 'docflow_secret_key_2026_super_secure';
+
+if (process.env.NODE_ENV === 'production' && process.env.ALLOW_INSECURE_DEV_SECRETS !== '1') {
+  const encKey = String(process.env.ENCRYPTION_KEY || '').trim();
+  const jwtSecret = String(process.env.JWT_SECRET || '').trim();
+  const isWeak =
+    !encKey ||
+    encKey.length < 32 ||
+    encKey === DEFAULT_INSECURE_KEY ||
+    encKey.includes('CHANGE_ME') ||
+    (jwtSecret && encKey === jwtSecret);
+  if (isWeak) {
+    throw new Error(
+      '[SECURITY FATAL] ENCRYPTION_KEY must be explicitly set in production (>= 32 chars, non-default, distinct from JWT_SECRET).'
+    );
+  }
+}
+
 const SECRET_KEY = crypto
   .createHash('sha256')
-  .update(process.env.ENCRYPTION_KEY || process.env.JWT_SECRET || 'docflow_secret_key_2026_super_secure')
+  .update(process.env.ENCRYPTION_KEY || process.env.JWT_SECRET || DEFAULT_INSECURE_KEY)
   .digest();
 
 function encrypt(text) {

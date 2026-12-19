@@ -833,7 +833,7 @@ window.CalendarModule = (function() {
           </h3>
           <div style="display: flex; gap: 6px; flex-wrap: wrap;">
             <span class="badge ${isConf ? 'badge-active' : 'badge-primary'}">${isConf ? '<svg class="df-ico" width="15" height="15" aria-hidden="true"><use href="#df-ico-video"/></svg> Конференция' : '<svg class="df-ico" width="15" height="15" aria-hidden="true"><use href="#df-ico-clipboard"/></svg> Задача'}</span>
-            ${event.priority ? `<span class="badge badge-warning">Приоритет: ${event.priority}</span>` : ''}
+            ${event.priority ? `<span class="badge badge-warning">Приоритет: ${AppState.escapeHtml(event.priority)}</span>` : ''}
             ${event.category ? `<span class="badge badge-subtle">Категория: ${AppState.escapeHtml(event.category)}</span>` : ''}
           </div>
         </div>

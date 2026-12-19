@@ -13,8 +13,20 @@ const searchQueue = require('../utils/search_queue');
 const multer = require('multer');
 const { encrypt, decryptStrict } = require('../utils/crypto');
 const { authenticateToken } = require('../middleware/auth');
-const { secureFileFilter } = require('../middleware/upload');
+const { secureFileFilter, ALLOWED_EXTENSIONS, FORBIDDEN_EXTENSIONS, UPLOADS_DIR: SHARED_UPLOADS_DIR } = require('../middleware/upload');
 const { fixFilenameEncoding, getExtensionFromMime, ensureFileExtension } = require('../utils/encoding');
+
+function isAllowedMailAttachment(filename, mimeType) {
+  const cleanName = fixFilenameEncoding(filename || '');
+  let ext = path.extname(cleanName).toLowerCase();
+  if (!ext && mimeType) {
+    ext = String(getExtensionFromMime(mimeType) || '').toLowerCase();
+  }
+  if (!ext || FORBIDDEN_EXTENSIONS.has(ext) || !ALLOWED_EXTENSIONS.has(ext)) {
+    return { allowed: false, ext: ext || '' };
+  }
+  return { allowed: true, ext };
+}
 
 const UPLOADS_DIR = path.join(__dirname, '../../uploads');
 if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -678,11 +690,17 @@ async function syncMailboxFolder(client, folderPath, dbFolder, userId, s, limit 
                 }
               }
 
-              // Process attachments asynchronously
+              // Process attachments asynchronously (only safe whitelisted file types)
               if (insertedMailId && parsed.attachments && parsed.attachments.length > 0) {
                 for (const att of parsed.attachments) {
                   if (att.filename && !att.related) {
-                    const safeFileName = `${Date.now()}_${att.filename.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+                    const check = isAllowedMailAttachment(att.filename, att.contentType);
+                    if (!check.allowed) {
+                      console.warn(`[MailSync Security] Пропущено вложение запрещённого типа "${check.ext || 'unknown'}" (${att.filename}) в письме #${insertedMailId}`);
+                      continue;
+                    }
+                    const baseClean = path.basename(att.filename).replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.{2,}/g, '_');
+                    const safeFileName = `${Date.now()}_${baseClean}`;
                     const filePath = path.join(mailUploadDir, safeFileName);
                     if (att.content && Buffer.isBuffer(att.content)) {
                       await fs.promises.writeFile(filePath, att.content);
@@ -693,7 +711,7 @@ async function syncMailboxFolder(client, folderPath, dbFolder, userId, s, limit 
                       `, [insertedMailId, att.filename, att.contentType || 'application/octet-stream', att.size || att.content.length, filePath]);
 
                       if (attIns.rows[0] && typeof searchQueue.enqueueSource === 'function') {
-                        const attExt = path.extname(att.filename).replace('.', '').toLowerCase() || getExtensionFromMime(att.contentType).replace('.', '');
+                        const attExt = check.ext.replace('.', '');
                         searchQueue.enqueueSource('mail_attachment', attIns.rows[0].id, filePath, attExt);
                       }
                     }
@@ -1037,21 +1055,33 @@ router.post('/attachments/:id/import', authenticateToken, async (req, res) => {
     }
 
     const att = attRes.rows[0];
-    if (!fs.existsSync(att.file_path)) {
+    const uploadsRoot = path.resolve(SHARED_UPLOADS_DIR);
+    const resolvedAttPath = path.resolve(att.file_path || '');
+    if (!resolvedAttPath.startsWith(uploadsRoot + path.sep)) {
+      return res.status(403).json({ error: 'Недопустимый путь к файлу вложения' });
+    }
+    if (!fs.existsSync(resolvedAttPath)) {
       return res.status(404).json({ error: 'Файл вложения не найден на сервере' });
+    }
+
+    const nameCheck = isAllowedMailAttachment(att.file_name, att.file_type);
+    const pathCheck = isAllowedMailAttachment(path.basename(resolvedAttPath), att.file_type);
+    if (!nameCheck.allowed || !pathCheck.allowed) {
+      return res.status(400).json({ error: 'Импорт файлов данного типа в Документы запрещён политикой безопасности' });
     }
 
     // Copy attachment to main Documents uploads directory
     const docsUploadDir = path.join(__dirname, '../../uploads');
     if (!fs.existsSync(docsUploadDir)) fs.mkdirSync(docsUploadDir, { recursive: true });
 
-    const newDocFileName = `doc-mail-import-${Date.now()}_${att.file_name.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+    const safeImportBase = path.basename(att.file_name || 'file').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.{2,}/g, '_');
+    const newDocFileName = `doc-mail-import-${Date.now()}_${safeImportBase}`;
     const newDocFilePath = path.join(docsUploadDir, newDocFileName);
-    fs.copyFileSync(att.file_path, newDocFilePath);
+    fs.copyFileSync(resolvedAttPath, newDocFilePath);
 
     const cleanName = fixFilenameEncoding(att.file_name);
     const title = cleanName || `Документ из письма (${att.subject || 'без темы'})`;
-    const ext = path.extname(cleanName).replace('.', '').toLowerCase() || 'bin';
+    const ext = nameCheck.ext.replace('.', '');
 
     const insDoc = await db.query(`
       INSERT INTO documents (title, file_name, file_type, file_size, file_path, category, created_by)

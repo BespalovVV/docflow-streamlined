@@ -3,6 +3,14 @@ const router = express.Router();
 const db = require('../db');
 const { authenticateToken, requireAdmin } = require('../middleware/auth');
 
+function isSafeLocationOrLink(raw) {
+  const val = String(raw || '').trim();
+  if (!val) return true;
+  if (/^(javascript|data|vbscript|file)\s*:/i.test(val)) return false;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(val) && !/^https?:\/\//i.test(val)) return false;
+  return true;
+}
+
 // GET /api/conferences
 router.get('/', authenticateToken, async (req, res) => {
   try {
@@ -100,6 +108,9 @@ router.post('/', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { title, description, start_time, end_time, location_or_link, meeting_format, participant_ids } = req.body;
     if (!title || !start_time || !end_time) return res.status(400).json({ error: 'Заполните тему и время конференции' });
+    if (location_or_link && !isSafeLocationOrLink(location_or_link)) {
+      return res.status(400).json({ error: 'Недопустимая ссылка встречи: разрешены только http:// и https://' });
+    }
 
     await client.query('BEGIN');
 
@@ -138,6 +149,9 @@ router.patch('/:id', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const { title, description, start_time, end_time, location_or_link, meeting_format, participant_ids } = req.body;
+    if (location_or_link && !isSafeLocationOrLink(location_or_link)) {
+      return res.status(400).json({ error: 'Недопустимая ссылка встречи: разрешены только http:// и https://' });
+    }
 
     await client.query('BEGIN');
 

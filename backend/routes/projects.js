@@ -3,6 +3,13 @@ const router = express.Router();
 const db = require('../db');
 const { authenticateToken, requireAdmin } = require('../middleware/auth');
 
+function isSafeGitUrl(raw) {
+  const val = String(raw || '').trim();
+  if (!val) return true;
+  if (/^(javascript|data|vbscript|file)\s*:/i.test(val)) return false;
+  return /^https?:\/\//i.test(val) || /^git@[a-zA-Z0-9._-]+:[a-zA-Z0-9._/-]+$/i.test(val);
+}
+
 // GET /api/projects - List projects (admins see all, employees see relevant)
 router.get('/', authenticateToken, async (req, res) => {
   try {
@@ -82,6 +89,9 @@ router.post('/', authenticateToken, requireAdmin, async (req, res) => {
     if (!projectTitle || !projectTitle.trim()) {
       return res.status(400).json({ error: 'Укажите название проекта' });
     }
+    if (git_url && !isSafeGitUrl(git_url)) {
+      return res.status(400).json({ error: 'Недопустимый URL репозитория: разрешены только http://, https:// или git@' });
+    }
 
     let parsedDirectionId = direction_id ? parseInt(direction_id, 10) : null;
     if (parsedDirectionId) {
@@ -112,7 +122,13 @@ router.patch('/:id', authenticateToken, requireAdmin, async (req, res) => {
 
     if (title) { params.push(title.trim()); updates.push(`title = $${params.length}`); }
     if (description !== undefined) { params.push(description); updates.push(`description = $${params.length}`); }
-    if (git_url !== undefined) { params.push(git_url.trim()); updates.push(`git_url = $${params.length}`); }
+    if (git_url !== undefined) {
+      if (git_url && !isSafeGitUrl(git_url)) {
+        return res.status(400).json({ error: 'Недопустимый URL репозитория: разрешены только http://, https:// или git@' });
+      }
+      params.push(String(git_url || '').trim());
+      updates.push(`git_url = $${params.length}`);
+    }
     if (status) { params.push(status); updates.push(`status = $${params.length}`); }
     if (start_date !== undefined) { params.push(start_date || null); updates.push(`start_date = $${params.length}`); }
     if (end_date !== undefined) { params.push(end_date || null); updates.push(`end_date = $${params.length}`); }

@@ -323,6 +323,52 @@ async function run() {
     assert.equal(unknownResetRes.status, 200);
     assert.equal(sentEmails.length, 1);
 
+    // Защита от Host Header Poisoning в production при пустом APP_PUBLIC_URL
+    {
+      const prevNodeEnv = process.env.NODE_ENV;
+      const prevAppUrl = process.env.APP_PUBLIC_URL;
+      const prevCors = process.env.CORS_ALLOWED_ORIGINS;
+      process.env.NODE_ENV = 'production';
+      process.env.APP_PUBLIC_URL = '';
+      process.env.CORS_ALLOWED_ORIGINS = 'https://docflow.trusted.test';
+      const fakeReq = { protocol: 'https', secure: true, get: () => 'evil.attacker.test' };
+      const safeOrigin = systemMailer.getPublicAppOrigin(fakeReq);
+      assert.equal(safeOrigin, 'https://docflow.trusted.test', 'Поддельный Host-заголовок в production должен игнорироваться');
+      process.env.NODE_ENV = prevNodeEnv;
+      process.env.APP_PUBLIC_URL = prevAppUrl;
+      if (prevCors === undefined) delete process.env.CORS_ALLOWED_ORIGINS;
+      else process.env.CORS_ALLOWED_ORIGINS = prevCors;
+    }
+
+    // При сбое SMTP возвращается тот же нейтральный 200 (без user enumeration), а токен помечается использованным
+    {
+      const savedFactory = systemMailer.setTransportFactoryForTests;
+      savedFactory(() => ({
+        sendMail: async () => {
+          throw new Error('Temporary SMTP failure');
+        }
+      }));
+      const failSmtpRes = await fetch(`${testSrv.baseUrl}/api/auth/password-reset/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: userEmail })
+      });
+      assert.equal(failSmtpRes.status, 200, 'При сбое SMTP должен возвращаться нейтральный 200 без утечки существования email');
+      const activeAfterFail = await db.query(
+        'SELECT id FROM password_reset_tokens WHERE user_id = $1 AND used_at IS NULL',
+        [regularUserId]
+      );
+      assert.equal(activeAfterFail.rows.length, 0, 'Неотправленный токен должен быть отозван');
+
+      // Восстанавливаем мок транспорта
+      systemMailer.setTransportFactoryForTests((cfg, accessToken) => ({
+        sendMail: async (mailOptions) => {
+          sentEmails.push({ cfg, accessToken, mailOptions });
+          return { messageId: `<msg-${sentEmails.length}@docflow.test>` };
+        }
+      }));
+    }
+
     // Реальный email -> письмо уходит, токен захеширован в БД
     const resetReq1 = await fetch(`${testSrv.baseUrl}/api/auth/password-reset/request`, {
       method: 'POST',
@@ -340,7 +386,7 @@ async function run() {
     assert.ok(match1 && match1[1], 'В письме должна присутствовать ссылка ?reset_token=...');
     const rawToken1 = decodeURIComponent(match1[1]);
 
-    const tokRows1 = await db.query('SELECT token_hash, used_at FROM password_reset_tokens WHERE user_id = $1', [regularUserId]);
+    const tokRows1 = await db.query('SELECT token_hash, used_at FROM password_reset_tokens WHERE user_id = $1 AND used_at IS NULL', [regularUserId]);
     assert.equal(tokRows1.rows.length, 1);
     assert.notEqual(tokRows1.rows[0].token_hash, rawToken1, 'Сырой токен не должен храниться в БД');
 

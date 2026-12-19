@@ -3,6 +3,13 @@ const router = express.Router();
 const db = require('../db');
 const { authenticateToken, requireAdmin } = require('../middleware/auth');
 
+function isSafeGitUrl(raw) {
+  const val = String(raw || '').trim();
+  if (!val) return true;
+  if (/^(javascript|data|vbscript|file)\s*:/i.test(val)) return false;
+  return /^https?:\/\//i.test(val) || /^git@[a-zA-Z0-9._-]+:[a-zA-Z0-9._/-]+$/i.test(val);
+}
+
 // GET /api/directions - List all directions with project and material counts (pre-aggregated CTEs, no OR-join Cartesian fan-out)
 router.get('/', authenticateToken, async (req, res) => {
   try {
@@ -164,6 +171,9 @@ router.post('/:id/projects', authenticateToken, requireAdmin, async (req, res) =
     const { id } = req.params;
     const { title, description, git_url, status, start_date, end_date, budget } = req.body;
     if (!title || !title.trim()) return res.status(400).json({ error: 'Укажите название проекта' });
+    if (git_url && !isSafeGitUrl(git_url)) {
+      return res.status(400).json({ error: 'Недопустимый URL репозитория: разрешены только http://, https:// или git@' });
+    }
 
     const dirCheck = await db.query('SELECT id FROM directions WHERE id = $1', [id]);
     if (dirCheck.rows.length === 0) return res.status(404).json({ error: 'Направление не найдено' });

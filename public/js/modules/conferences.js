@@ -227,7 +227,7 @@ window.ConferencesModule = (function() {
       renderConfList();
 
     } catch (err) {
-      containerEl.innerHTML = `<div class="form-error">Ошибка: ${err.message}</div>`;
+      containerEl.innerHTML = `<div class="form-error">Ошибка: ${AppState.escapeHtml(err.message)}</div>`;
     }
   }
 

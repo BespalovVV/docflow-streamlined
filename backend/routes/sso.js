@@ -469,6 +469,11 @@ router.get('/callback', async (req, res) => {
     return browserRedirect(res, '/', { sso_error: 'Некорректный идентификатор пользователя от LabSpace.' });
   }
 
+  const amrList = Array.isArray(payload?.amr) ? payload.amr.map(x => String(x || '').toLowerCase()) : [];
+  if (!amrList.includes('totp')) {
+    return browserRedirect(res, '/', { sso_error: 'Сквозной вход требует подтверждённой 2FA на стороне LabSpace.' });
+  }
+
   const externalEmail = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
 
   try {
@@ -486,6 +491,11 @@ router.get('/callback', async (req, res) => {
         return browserRedirect(res, '/', { sso_error: 'Привязанный пользователь DocFlow не найден.' });
       }
       const user = userRes.rows[0];
+      if (!user.totp_enabled) {
+        return browserRedirect(res, '/', {
+          sso_error: 'Для входа через SSO сначала настройте 2FA в DocFlow (войдите один раз по логину и паролю).'
+        });
+      }
       if (externalEmail) {
         await db.query('UPDATE sso_links SET external_email = $1 WHERE id = $2', [externalEmail, linkRes.rows[0].link_id]).catch(() => {});
       }

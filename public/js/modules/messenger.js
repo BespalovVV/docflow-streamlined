@@ -1142,9 +1142,8 @@ window.MessengerModule = (function () {
   function initSSE() {
     if (chatEventSource) return;
     try {
-      const token = AppState.getToken ? AppState.getToken() : localStorage.getItem('token');
-      const streamUrl = token ? `/api/messenger/stream?token=${encodeURIComponent(token)}` : '/api/messenger/stream';
-      chatEventSource = new EventSource(streamUrl);
+      // Аутентификация выполняется через httpOnly cookie docflow_token (без передачи JWT в URL)
+      chatEventSource = new EventSource('/api/messenger/stream');
 
       chatEventSource.onmessage = async (e) => {
         try {

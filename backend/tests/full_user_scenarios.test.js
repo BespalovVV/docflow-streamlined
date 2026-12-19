@@ -475,7 +475,9 @@ async function runFullSystemScenariosTests() {
     console.log('    ✅ 7.9.1. Финальное закрытие документа всеми пользователями обработано — Успешно');
 
     // 7.10 Скачивание документа
-    const dlRes = await apiRequest(`/api/documents/download/${testDocxId}?token=${adminToken}`);
+    const dlRes = await apiRequest(`/api/documents/download/${testDocxId}`, {
+      headers: { 'Authorization': `Bearer ${adminToken}` }
+    });
     assert.strictEqual(dlRes.status, 200);
     console.log('  ✅ 7.10. Скачивание документа с валидацией токена — Успешно');
 
